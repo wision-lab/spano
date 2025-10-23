@@ -33,5 +33,13 @@ dev = [
 features = ["pyo3/extension-module"]
 python-source = "python"
 
+[dependency-groups]
+dev = [
+    "ipykernel>=6.29.5",
+    "ipython>=8.12.3",
+    "jupyter>=1.1.1",
+    "sympy>=1.13.3",
+]
+
 [project.scripts]
 spano = "spano:cli_entrypoint"

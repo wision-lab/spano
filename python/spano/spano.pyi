@@ -42,7 +42,7 @@ class Mapping:
     @staticmethod
     def maximum_extent(
         maps: List[Mapping], sizes: List[Tuple[int, int]]
-    ) -> Tuple[npt.NDArray, Mapping]: ...
+    ) -> Tuple[npt.NDArray, npt.NDArray]: ...
     @staticmethod
     def interpolate_scalar(
         ts: List[float], maps: List[Mapping], query: float

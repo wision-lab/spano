@@ -1,18 +1,187 @@
 use anyhow::{anyhow, Result};
 use cached::proc_macro::cached;
+use conv::ValueInto;
+use heapless::Vec as hVec;
 use image::Pixel;
 use imageproc::definitions::{Clamp, Image};
-use itertools::Itertools;
+use itertools::{multizip, Itertools};
 use ndarray::{
-    azip, concatenate, s, stack, Array, Array1, Array2, Array3, ArrayBase, Axis, Ix3, NewAxis,
-    RawData,
+    azip, concatenate, s, stack, Array, Array1, Array2, Array3, ArrayBase, Axis, Dimension, Ix3,
+    NewAxis, RawData,
 };
 use numpy::{PyArray3, ToPyArray};
 use photoncube::transforms::{array3_to_image, ref_image_to_array3};
 use pyo3::{prelude::*, types::PyList};
-use rayon::iter::{IntoParallelIterator, ParallelIterator};
+use rayon::{
+    iter::{IntoParallelIterator, IntoParallelRefMutIterator, ParallelIterator},
+    slice::ParallelSliceMut,
+};
 
-use crate::{lk::pyarray_to_im_bridge, utils::get_pbar, warps::Mapping};
+use crate::{bridge::pyarray_to_im_bridge, utils::get_pbar, warps::Mapping};
+
+/// Main workhorse for warping, use directly if output/warped_points buffers can be
+/// reused or if something other than simple assignment is needed.
+///
+/// Args:
+///     data:
+///         Data to warp from, this can be any Array3
+///     out:
+///         Pre-allocated buffer in which to put interpolated data. In the simplest case,
+///         it should be an Array3 as well, but since we can interpolate at any arbitrary
+///         point, it need not be of dimensionality 3. In practice we operate on the flattened
+///         buffer anyways, so the only important value is the channel depth, which is assumed
+///         to be the same as the data channel depth.
+///     valid:
+///         Pre-allocated buffer which will hold which pixels have been warped. This tracks which
+///         pixels are out of bounds. Again, dimensionality is not important here.
+///     warped_points: Nx2 array of xy pairs of points to sample which have already been warped.
+///     background: If provided, interpolate between this color and data when sample is near border.
+///     func:
+///         Option of a function that describes what to do with sampled pixel.
+///         It takes a mutable reference slice of the `out` buffer and a (possibly longer)
+///         ref slice of the new sampled pixel.    
+#[allow(clippy::type_complexity)]
+pub fn sample_array3_into<T, S1, S2, S3, D1, D2>(
+    data: &ArrayBase<S1, Ix3>,
+    out: &mut ArrayBase<S2, D1>,
+    valid: &mut ArrayBase<S3, D2>,
+    warped_points: &Array2<f32>,
+    background: Option<Array1<T>>,
+    func: Option<fn(&mut [T], &[T])>,
+) -> Result<()>
+where
+    S1: RawData<Elem = T> + ndarray::Data,
+    S2: RawData<Elem = T> + ndarray::DataMut,
+    S3: RawData<Elem = bool> + ndarray::DataMut,
+    T: num_traits::Zero + Clone + Copy + ValueInto<f32> + Send + Sync + Clamp<f32>,
+    D1: Dimension,
+    D2: Dimension,
+    f32: From<T>,
+{
+    const MAX_CHANNELS: usize = 8;
+    let (data_h, data_w, data_c) = data.dim();
+
+    if data_c > MAX_CHANNELS {
+        panic!("Maximum supported channel depth is {MAX_CHANNELS}, data has {data_c} channels.");
+    }
+
+    // If no reduction function is present, simply assign to slice
+    let func = func.unwrap_or(|dst, src| dst.iter_mut().zip(src).for_each(|(d, s)| *d = *s));
+
+    // If a background is specified, use that, otherwise use zeros
+    let (background, has_bkg) = if let Some(bkg) = background {
+        let bkg_c = bkg.len();
+        if bkg_c != data_c {
+            panic!("Background must have same number of channels as data, got {bkg_c} and {data_c} respectively.");
+        }
+        (bkg, true)
+    } else {
+        (Array1::<T>::zeros(data_c), false)
+    };
+
+    // Warp all points and determine indices of in-bound ones
+    let in_range_x = |x: f32, padding: f32| -padding <= x && x <= (data_w as f32) - 1.0 + padding;
+    let in_range_y = |y: f32, padding: f32| -padding <= y && y <= (data_h as f32) - 1.0 + padding;
+    let in_range = |x: f32, y: f32| {
+        in_range_x(x, has_bkg as i32 as f32) && in_range_y(y, has_bkg as i32 as f32)
+    };
+
+    // Data sampler (enables smooth transition to bkg, i.e no jaggies)
+    let bkg_slice = background
+        .as_slice()
+        .expect("Background should be contiguous in memory");
+    let data_slice = data
+        .as_slice()
+        .expect("Data should be contiguous and HWC format");
+    let get_pix_unchecked = |x: f32, y: f32| {
+        let offset = ((y as usize) * data_w + (x as usize)) * data_c;
+        unsafe { data_slice.get_unchecked(offset..offset + data_c) }
+    };
+    let get_pix_or_bkg = |x: f32, y: f32| {
+        if x < 0f32 || x >= data_w as f32 || y < 0f32 || y >= data_h as f32 {
+            bkg_slice
+        } else {
+            get_pix_unchecked(x, y)
+        }
+    };
+
+    (
+        out.as_slice_mut().unwrap().par_chunks_mut(data_c),
+        valid.as_slice_mut().unwrap().par_iter_mut(),
+        warped_points.column(0).axis_iter(Axis(0)),
+        warped_points.column(1).axis_iter(Axis(0)),
+    )
+        .into_par_iter()
+        .for_each(|(out_slice, valid_slice, x_, y_)| {
+            let x = *x_.into_scalar();
+            let y = *y_.into_scalar();
+
+            if !in_range(x, y) {
+                if has_bkg {
+                    func(out_slice, bkg_slice);
+                }
+                *valid_slice = false;
+                return;
+            }
+
+            // Actually do bilinear interpolation
+            let left = x.floor();
+            let right = left + 1f32;
+            let top = y.floor();
+            let bottom = top + 1f32;
+            let right_weight = x - left;
+            let left_weight = 1.0 - right_weight;
+            let bottom_weight = y - top;
+            let top_weight = 1.0 - bottom_weight;
+
+            let (tl, tr, bl, br) = if (0.0 <= left && right <= (data_w as f32) - 1.0)
+                && (0.0 <= top && bottom <= (data_h as f32) - 1.0)
+            {
+                // Strictly in range, no neighboring pixels are bkg
+                (
+                    get_pix_unchecked(left, top),
+                    get_pix_unchecked(right, top),
+                    get_pix_unchecked(left, bottom),
+                    get_pix_unchecked(right, bottom),
+                )
+            } else {
+                // Might be on border...
+                (
+                    get_pix_or_bkg(left, top),
+                    get_pix_or_bkg(right, top),
+                    get_pix_or_bkg(left, bottom),
+                    get_pix_or_bkg(right, bottom),
+                )
+            };
+
+            // Currently, the channel dimension cannot be known at compile time
+            // even if it's usually either P::CHANNEL_COUNT, 3 or 1. Letting the compiler know
+            // this info would be done via generic_const_exprs which are currently unstable.
+            // Without this we can either:
+            //      1) Collect all channels into a Vec and process that, which incurs a _lot_
+            //         of allocs of small vectors (one per pixel), but allows for whole pixel operations.
+            //      2) Process subpixels in a streaming manner with iterators. Avoids unnecessary
+            //         allocs but constrains us to only subpixel ops (add, mul, etc).
+            // We choose to collect into a vector for greater flexibility, however we use a heapless
+            // vectors which saves us from the alloc at the cost of a constant and maximum channel depth.
+            // The alternative (subpix) was implemented in commit "[main 7ecb546] load photoncube".
+            // See: https://github.com/rust-lang/rust/issues/76560
+            let value: hVec<T, MAX_CHANNELS> = multizip((tl, tr, bl, br))
+                .map(|(tl, tr, bl, br)| {
+                    T::clamp(
+                        top_weight * left_weight * f32::from(*tl)
+                            + top_weight * right_weight * f32::from(*tr)
+                            + bottom_weight * left_weight * f32::from(*bl)
+                            + bottom_weight * right_weight * f32::from(*br),
+                    )
+                })
+                .collect();
+
+            func(out_slice, &value);
+            *valid_slice = true;
+        });
+    Ok(())
+}
 
 /// Computes normalized and clipped distance transform (bwdist) for rectangle that fills image.
 #[cached(sync_writes = "by_key")]
@@ -140,25 +309,22 @@ pub fn merge_arrays<S>(
 where
     S: RawData<Elem = f32> + ndarray::Data,
 {
-    let [frame_size] = frames
-        .iter()
-        .map(|f| f.dim())
-        .unique()
-        .collect::<Vec<(usize, usize, usize)>>()[..]
-    else {
+    let [(h, w, c)] = frames.iter().map(|f| f.dim()).unique().collect_vec()[..] else {
         return Err(anyhow!("All frames must have same size."));
     };
-    let (h, w, c) = frame_size;
 
-    let ((canvas_h, canvas_w), offset) = if let Some(val) = size {
-        (val, Mapping::identity(None))
+    let ((canvas_h, canvas_w), (offset_x, offset_y)) = if let Some(val) = size {
+        (val, (0.0, 0.0))
     } else {
-        let (extent, offset) = Mapping::maximum_extent(mappings, &[(w, h)]);
+        let (extent, offset) = Mapping::maximum_extent(mappings, &[(w, h)])?;
         let (canvas_w, canvas_h) = extent
             .iter()
             .collect_tuple()
             .expect("Canvas should have width and height");
-        ((canvas_h.ceil() as usize, canvas_w.ceil() as usize), offset)
+        (
+            (canvas_h.ceil() as usize, canvas_w.ceil() as usize),
+            offset.to_vec().into_iter().collect_tuple().unwrap(),
+        )
     };
 
     let mut canvas: Array3<f32> = Array3::zeros((canvas_h, canvas_w, (c + 1)));
@@ -189,7 +355,7 @@ where
     let pbar = get_pbar(frames.len(), message);
     for (frame, map) in frames.iter().zip(mappings) {
         let frame = concatenate(Axis(2), &[frame.view(), weights.view()])?;
-        map.transform(None, Some(offset.clone()))
+        map.shift_by(offset_x, offset_y)?
             .warp_array3_into::<f32, _, _, _, _, _>(
                 &frame.as_standard_layout(),
                 &mut canvas,
@@ -197,7 +363,7 @@ where
                 &points,
                 None,
                 Some(merge),
-            );
+            )?;
         pbar.inc(1);
     }
 

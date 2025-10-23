@@ -201,7 +201,7 @@ where
                 .clone()
                 .into_iter()
                 .map(|ve| image_to_array3(ve).mapv(f32::from))
-                .collect::<Vec<_>>()
+                .collect_vec()
                 .as_slice(),
             &mappings[..],
             false,

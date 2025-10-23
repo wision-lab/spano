@@ -24,15 +24,18 @@ pub fn benchmark_warp_array3(c: &mut Criterion) {
         .unwrap()
         .mapv(|v| v as f32);
 
-    let map = Mapping::from_matrix(
+    let map = Mapping::new(
         array![
             [0.47654548, -0.045553986, 4.847797],
             [-0.14852144, 0.6426208, 2.1364543],
             [-0.009891294, -0.0021317923, 0.88151735]
-        ],
+        ]
+        .into_dyn(),
         TransformationType::Projective,
+        None,
     )
-    .rescale(1.0 / 16.0);
+    .scale_by(1.0 / 16.0)
+    .unwrap();
 
     c.bench_function("warp_array3", |b| {
         b.iter(|| {
@@ -106,16 +109,19 @@ pub fn benchmark_merge_images(c: &mut Criterion) {
         .into_rgb8();
     let imgs = [img_src, img_dst];
 
-    let map = Mapping::from_matrix(
+    let map = Mapping::new(
         array![
             [0.47654548, -0.045553986, 4.847797],
             [-0.14852144, 0.6426208, 2.1364543],
             [-0.009891294, -0.0021317923, 0.88151735]
-        ],
+        ]
+        .into_dyn(),
         TransformationType::Projective,
+        None,
     )
-    .rescale(1.0 / 16.0);
-    let maps = [Mapping::identity(None), map];
+    .scale_by(1.0 / 16.0)
+    .unwrap();
+    let maps = [Mapping::identity(None, None), map];
 
     c.bench_function("merge_images", |b| {
         b.iter(|| {
