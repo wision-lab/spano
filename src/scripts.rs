@@ -10,6 +10,7 @@ use image::{
     EncodableLayout, ImageReader, Luma, Pixel, PixelWithColorType, Rgb,
 };
 use imageproc::definitions::{Clamp, Image};
+use itertools::Itertools;
 use ndarray::{Array1, Axis, Slice};
 use photoncube::{
     cube::PhotonCube,
@@ -79,7 +80,7 @@ fn match_imgpair(global_args: &Cli, lk_args: &MatchingArgs) -> Result<()> {
         iclk(
             &img1,
             &img2,
-            Mapping::from_params(vec![0.0; 8]),
+            Mapping::from_standard_params(vec![0.0; 8], None)?,
             weights.as_ref(),
             lk_args.multi,
             Some(lk_args.iterations),
@@ -93,7 +94,7 @@ fn match_imgpair(global_args: &Cli, lk_args: &MatchingArgs) -> Result<()> {
         iclk(
             &img1,
             &img2,
-            Mapping::from_params(vec![0.0; 8]),
+            Mapping::from_standard_params(vec![0.0; 8], None)?,
             weights.as_ref(),
             lk_args.multi,
             Some(lk_args.iterations),
@@ -109,7 +110,7 @@ fn match_imgpair(global_args: &Cli, lk_args: &MatchingArgs) -> Result<()> {
     println!(
         "Found following mapping in {:} steps:\n{:6.4}",
         num_steps - 1,
-        &mapping.rescale(1.0 / lk_args.downscale).mat
+        &mapping.scale_by(1.0 / lk_args.downscale)?.mat
     );
     if let Some(out_path) = &global_args.output {
         let out = mapping.warp_image(
@@ -119,7 +120,7 @@ fn match_imgpair(global_args: &Cli, lk_args: &MatchingArgs) -> Result<()> {
                 (w1 as f32 / lk_args.downscale).round() as usize,
             ),
             Some(Rgb([128, 0, 0])),
-        );
+        )?;
         out.save(&out_path)?;
         println!("Saving warped image to {out_path:?}...");
     }
@@ -170,9 +171,9 @@ fn make_panorama(global_args: &Cli, pano_args: &PanoArgs) -> Result<()> {
     }
 
     if cube.view()?.ndim() == 3 {
-        _make_panorama::<Luma<u8>>(cube, &global_args, &pano_args)
+        _make_panorama::<Luma<u8>>(cube, global_args, pano_args)
     } else {
-        _make_panorama::<Rgb<u8>>(cube, &global_args, &pano_args)
+        _make_panorama::<Rgb<u8>>(cube, global_args, pano_args)
     }
 }
 
@@ -221,8 +222,8 @@ where
         None
     };
 
-    let post_process_im_fn = if let Some(ref post_process_fn) = post_process_fn {
-        Some(|im: Image<P>| {
+    let post_process_im_fn = post_process_fn.as_ref().map(|post_process_fn| {
+        |im: Image<P>| {
             array3_to_image::<P>(
                 post_process_fn(
                     image_to_array3(im)
@@ -234,10 +235,8 @@ where
                 .unwrap()
                 .mapv(|v| P::Subpixel::clamp(v * 255.0)),
             )
-        })
-    } else {
-        None
-    };
+        }
+    });
 
     let callback_fn = if let Some(viz_path) = &global_args.viz_output {
         Some(visualization_callback(
@@ -279,12 +278,12 @@ where
     if let Some(outpath) = &global_args.output {
         // Interpolate mapping to every granular frame
         let acc_maps =
-            Mapping::accumulate_wrt_idx(all_mappings[num_lvls - 1].clone(), pano_args.wrt);
+            Mapping::accumulate_wrt_idx(all_mappings[num_lvls - 1].clone(), pano_args.wrt)?;
         let interpd_maps = Mapping::interpolate_array(
             Array1::linspace(0.0, (num_ves - 1) as f32, num_ves).to_vec(),
             acc_maps,
             Array1::linspace(0.0, (num_ves - 1) as f32, granular_frames.len()).to_vec(),
-        );
+        )?;
         let mut canvas = merge_images(
             &interpd_maps,
             &granular_frames,
@@ -326,27 +325,27 @@ where
     // Save a baseline pano using the first lvl maps
     if let Some(baseline_path) = &pano_args.baseline_path {
         // Accumulate wrt center frame
-        let acc_maps = Mapping::accumulate_wrt_idx(all_mappings[0].clone(), pano_args.wrt);
+        let acc_maps = Mapping::accumulate_wrt_idx(all_mappings[0].clone(), pano_args.wrt)?;
 
         // Scale back to original size
-        let scaled_mappings: Vec<_> = acc_maps
+        let scaled_mappings = acc_maps
             .iter()
-            .map(|m| m.rescale(1.0 / ((1 << (num_lvls - 1)) as f32)))
-            .collect();
+            .map(|m| m.scale_by(1.0 / ((1 << (num_lvls - 1)) as f32)).unwrap())
+            .collect_vec();
 
         // Interpolate from all virtual exposures to all granular frames (if step != 1 these are not equal)
         let interpd_maps = Mapping::interpolate_array(
             Array1::linspace(0.0, (num_ves - 1) as f32, num_ves).to_vec(),
             scaled_mappings,
             Array1::linspace(0.0, (num_ves - 1) as f32, granular_frames.len()).to_vec(),
-        );
+        )?;
 
         // Repeat mapping such that it is constant for the duration of a burst frame
-        let interpd_maps: Vec<_> = interpd_maps
+        let interpd_maps = interpd_maps
             .into_iter()
             .step_by(num_frames_per_burst)
             .flat_map(|n| std::iter::repeat_n(n, num_frames_per_burst))
-            .collect();
+            .collect_vec();
 
         // Create baseline pano and save
         let mut canvas = merge_images(
@@ -379,7 +378,7 @@ pub fn cli_entrypoint(py: Python) -> Result<()> {
     let args = Cli::parse_from(env::args_os().skip(1));
 
     match &args.command {
-        Commands::LK(lk_args) => match_imgpair(&args, &lk_args),
-        Commands::Pano(pano_args) => make_panorama(&args, &pano_args),
+        Commands::LK(lk_args) => match_imgpair(&args, lk_args),
+        Commands::Pano(pano_args) => make_panorama(&args, pano_args),
     }
 }

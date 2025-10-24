@@ -8,6 +8,7 @@ use image::{
 };
 use imageproc::definitions::{Clamp, Image};
 use indicatif::{ParallelProgressIterator, ProgressStyle};
+use itertools::Itertools;
 use ndarray::{Array1, ArrayD, Axis};
 use photoncube::{
     cube::PhotonCubeView,
@@ -97,7 +98,7 @@ where
                 );
             }
 
-            apply_transforms(img, &transform[..])
+            apply_transforms(img, transform)
         })
         .collect();
 
@@ -122,14 +123,15 @@ where
 {
     let num_ves = (slice.len_of(Axis(0)) / burst_size) / step;
     let num_frames_per_burst = burst_size / granularity;
-    let mut mappings: Vec<Mapping> = vec![Mapping::from_params(vec![0.0; 2]); num_ves - 1];
+    let mut mappings: Vec<Mapping> =
+        vec![Mapping::from_standard_params(vec![0.0; 2], None)?; num_ves - 1];
     let mut all_mappings: Vec<Vec<Mapping>> = vec![];
     let mut virtual_exposures: Vec<Image<P>> = vec![];
 
     let granular_frames = make_granular_frames::<P>(
         slice,
         process_fn,
-        &transform,
+        transform,
         granularity,
         is_bitpacked,
         matching_args.downscale,
@@ -146,13 +148,13 @@ where
     // -------------------- Main hierarchical matching process ----------------------------
     for lvl in (0..num_lvls).rev() {
         // Interpolate mappings to all bitplanes
-        mappings = mappings.iter().map(|m| m.rescale(0.5)).collect();
+        mappings = mappings.iter().map(|m| m.scale_by(0.5).unwrap()).collect();
         let acc_maps = Mapping::accumulate(mappings.clone());
         let interpd_maps = Mapping::interpolate_array(
             Array1::linspace(0.0, (num_ves - 1) as f32, num_ves).to_vec(),
             acc_maps,
             Array1::linspace(0.0, (num_ves - 1) as f32, num_ves * num_frames_per_burst).to_vec(),
-        );
+        )?;
         let downscale = 1 << lvl;
 
         // Compute virtual exposure by merging `num_frames_per_chunk` granular frames, and downscaling result
@@ -177,7 +179,7 @@ where
             ))
             .map(|(frames, maps)| {
                 let img = merge_images(
-                    &Mapping::with_respect_to_idx(maps.to_vec(), 0.5),
+                    &Mapping::with_respect_to_idx(maps.to_vec(), 0.5).unwrap(),
                     frames,
                     Some((w as usize, h as usize)),
                     None,
@@ -216,7 +218,7 @@ where
         println!("Done.");
 
         // Augment mapping type every iteration
-        mappings = mappings.iter().map(|m| m.upgrade()).collect();
+        mappings = mappings.iter().map(|m| m.upgrade().unwrap()).collect();
 
         if let Some(callback) = &callback_fn {
             callback(mappings.clone(), &virtual_exposures, lvl, num_lvls)?;
@@ -249,8 +251,8 @@ where
             let file = format!("lvl-{}.mp4", num_lvls - lvl);
             let path = directory.join(file);
             stabilized_video(
-                &Mapping::accumulate_wrt_idx(mappings, wrt),
-                &frames,
+                &Mapping::accumulate_wrt_idx(mappings, wrt)?,
+                frames,
                 None,
                 Some(viz_fps),
                 Some(viz_step),

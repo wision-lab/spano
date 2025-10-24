@@ -14,7 +14,7 @@ use ndarray::{
 };
 use ndarray_linalg::solve::Inverse;
 use ndarray_ndimage::{correlate, BorderMode};
-use numpy::{Ix3, PyUntypedArrayMethods, ToPyArray};
+use numpy::{Ix3, ToPyArray};
 use photoncube::{signals::DeferredSignal, transforms::ref_image_to_array3};
 use pyo3::prelude::*;
 use rayon::prelude::*;
@@ -231,7 +231,7 @@ where
     S: RawData<Elem = f32> + ndarray::Data + Sync,
 {
     // Initialize values
-    let mut params = init_mapping.inverse()?.to_fast_params_unchecked()?;
+    let mut params = init_mapping.inverse()?.to_standard_params()?;
     let (h, w, c) = im2.dim();
     let num_points = w * h;
     let num_params = params.len();
@@ -264,79 +264,21 @@ where
     let zeros: Array1<f32> = ArrayBase::zeros(num_points);
 
     let steepest_descent_ic = match init_mapping.kind {
-        TransformationType::Identity => return Ok((Mapping::identity(None, None)?, vec![vec![]])),
+        TransformationType::Identity => {
+            return Ok((Mapping::identity(None, None).unwrap(), vec![vec![]]))
+        }
         TransformationType::Translational => {
-            let mut steepest_descent_ic = Array3::zeros((num_points, c, 9));
-
-            let jacobian_p = stack![
-                Axis(1),
-                stack![
-                    Axis(1),
-                    zeros,
-                    zeros,
-                    ones,
-                    zeros,
-                    zeros,
-                    zeros,
-                    zeros,
-                    zeros,
-                    zeros
-                ],
-                stack![
-                    Axis(1),
-                    zeros,
-                    zeros,
-                    zeros,
-                    zeros,
-                    zeros,
-                    ones,
-                    zeros,
-                    zeros,
-                    zeros
-                ]
-            ]; // (HWx2x9)
-
-            // Perform the batch matrix multiply of grad_im2 @ jacobian_p
-            par_azip!(
-                (
-                    mut v in steepest_descent_ic.axis_iter_mut(Axis(0)),
-                    a in grad_im2.axis_iter(Axis(0)),
-                    b in jacobian_p.axis_iter(Axis(0))
-                )
-                {v.assign(&a.dot(&b))}
-            );
-            steepest_descent_ic
+            // Jacobian is the identity, so just return the gradients
+            grad_im2
         }
         TransformationType::Homothety => {
-            let mut steepest_descent_ic = Array3::zeros((num_points, c, 9));
+            let mut steepest_descent_ic = Array3::zeros((num_points, c, num_params));
 
             let jacobian_p = stack![
                 Axis(1),
-                stack![
-                    Axis(1),
-                    xs,
-                    zeros,
-                    ones,
-                    zeros,
-                    zeros,
-                    zeros,
-                    zeros,
-                    zeros,
-                    zeros
-                ],
-                stack![
-                    Axis(1),
-                    zeros,
-                    zeros,
-                    zeros,
-                    zeros,
-                    ys,
-                    ones,
-                    zeros,
-                    zeros,
-                    zeros
-                ]
-            ]; // (HWx2x9)
+                stack![Axis(1), ones, zeros, xs],
+                stack![Axis(1), zeros, ones, ys]
+            ]; // (HWx2xN)
 
             // Perform the batch matrix multiply of grad_im2 @ jacobian_p
             par_azip!(
@@ -349,36 +291,34 @@ where
             );
             steepest_descent_ic
         }
-        TransformationType::Similarity | TransformationType::Affine => {
-            let mut steepest_descent_ic = Array3::zeros((num_points, c, 9));
+        TransformationType::Similarity => {
+            let mut steepest_descent_ic = Array3::zeros((num_points, c, num_params));
 
             let jacobian_p = stack![
                 Axis(1),
-                stack![
-                    Axis(1),
-                    xs,
-                    ys,
-                    ones,
-                    zeros,
-                    zeros,
-                    zeros,
-                    zeros,
-                    zeros,
-                    zeros
-                ],
-                stack![
-                    Axis(1),
-                    zeros,
-                    zeros,
-                    zeros,
-                    xs,
-                    ys,
-                    ones,
-                    zeros,
-                    zeros,
-                    zeros
-                ]
-            ]; // (HWx2x9)
+                stack![Axis(1), ones, zeros, xs, -ys.clone()],
+                stack![Axis(1), zeros, ones, ys, xs]
+            ]; // (HWx2xN)
+
+            // Perform the batch matrix multiply of grad_im2 @ jacobian_p
+            par_azip!(
+                (
+                    mut v in steepest_descent_ic.axis_iter_mut(Axis(0)),
+                    a in grad_im2.axis_iter(Axis(0)),
+                    b in jacobian_p.axis_iter(Axis(0))
+                )
+                {v.assign(&a.dot(&b))}
+            );
+            steepest_descent_ic
+        }
+        TransformationType::Affine => {
+            let mut steepest_descent_ic = Array3::zeros((num_points, c, num_params));
+
+            let jacobian_p = stack![
+                Axis(1),
+                stack![Axis(1), xs, zeros, ys, zeros, ones, zeros],
+                stack![Axis(1), zeros, xs, zeros, ys, zeros, ones]
+            ]; // (HWx2xN)
 
             // Perform the batch matrix multiply of grad_im2 @ jacobian_p
             par_azip!(
@@ -392,7 +332,7 @@ where
             steepest_descent_ic
         }
         TransformationType::Projective => {
-            let mut steepest_descent_ic = Array3::zeros((num_points, c, 9));
+            let mut steepest_descent_ic = Array3::zeros((num_points, c, num_params));
 
             // dW_dp evaluated at (x, p) and p=0 (identity transform)
             let jacobian_p = {
@@ -404,26 +344,24 @@ where
                     stack![
                         Axis(1),
                         xs,
+                        zeros,
                         ys,
+                        zeros,
                         ones,
                         zeros,
-                        zeros,
-                        zeros,
                         minus_xx,
-                        minus_xy,
-                        zeros
+                        minus_xy
                     ],
                     stack![
                         Axis(1),
                         zeros,
-                        zeros,
-                        zeros,
                         xs,
+                        zeros,
                         ys,
+                        zeros,
                         ones,
                         minus_xy,
-                        minus_yy,
-                        zeros
+                        minus_yy
                     ]
                 ]
             }; // (HWx2xN)
@@ -439,11 +377,7 @@ where
             );
             steepest_descent_ic
         }
-        TransformationType::OpticalFlow => {
-            // Jacobian is the identity, so just return the gradients (HWxCxN)
-            // grad_im2
-            unimplemented!()
-        }
+        TransformationType::OpticalFlow => unimplemented!(),
         TransformationType::Unknown => {
             return Err(anyhow!(
                 "Mapping type {:?} not supported!",
@@ -455,14 +389,13 @@ where
         .axis_iter(Axis(0))
         .map(|cn| cn.t().dot(&cn))
         .fold(Array2::<f32>::zeros((num_params, num_params)), |a, b| a + b);
-    println!("{:?}", &hessian);
     let hessian_inv = hessian.inv().unwrap();
     let steepest_descent_ic_t = steepest_descent_ic.permuted_axes([0, 2, 1]);
 
     // Tracking variables
     let pbar = get_pbar(max_iters.unwrap_or(250) as usize, message);
     let mut params_history = vec![];
-    params_history.push(params.clone().to_vec());
+    params_history.push(params.clone());
     let mut dps: VecDeque<Array2<f32>> = VecDeque::with_capacity(patience.unwrap_or(10) as usize);
 
     // Main optimization loop
@@ -471,8 +404,7 @@ where
 
         // Create mapping from params and use it to sample points from img1
         // TODO: Warp with background or without?
-        let mapping =
-            Mapping::from_fast_params_unchecked(&mut params, init_mapping.kind, Some((h, w)))?;
+        let mapping = Mapping::from_standard_params(params, Some((h, w)))?;
         mapping.warp_array3_into::<f32, _, _, _, _, _>(
             &img1_array,
             &mut warped_im1gray_pixels,
@@ -505,16 +437,13 @@ where
             // Sum them together, here we use reduce with a base value of zero
             .reduce(|| Array2::<f32>::zeros((num_params, 1)), |a, b| a + b);
         let dp: Array2<f32> = hessian_inv.dot(&sd_param_updates);
-        let mapping_dp = Mapping::from_fast_params_unchecked(
-            &mut dp.clone().into_flat(),
-            init_mapping.kind,
-            Some((h, w)),
-        )?;
+        let mapping_dp =
+            Mapping::from_standard_params(dp.clone().into_flat().to_vec(), Some((h, w)))?;
 
         // Update the parameters
         params = mapping
             .compose_with(&mapping_dp.inverse()?)?
-            .to_fast_params_unchecked()?;
+            .to_standard_params()?;
         params_history.push(params.clone().to_vec());
 
         // Push back dp update, pop old one if deque is full
@@ -535,8 +464,7 @@ where
     pbar.finish_and_clear();
 
     Ok((
-        Mapping::from_fast_params_unchecked(&mut params, init_mapping.kind, Some((h, w)))?
-            .inverse()?,
+        Mapping::from_standard_params(params, Some((h, w)))?.inverse()?,
         params_history,
     ))
 }
@@ -624,121 +552,124 @@ where
 
 // // --------------------------------------------------------------- Python Interface ---------------------------------------------------------------
 
-// /// Main iclk routine, which works for an arbitrary number of channels.
-// /// This returns the mapping that warps image 2 onto image 1's reference frame.
-// /// The param history however, corresponds to the inverse mappings, i.e from 1 to 2.
-// ///
-// /// Weights can be specified for image 1. They are concatenated to the reference image and
-// /// warped together. The warped weights then affect that pixel's loss and is effectively
-// /// discarded from the optimization step if it's zero.
-// ///
-// /// Note: No input validation is performed here, im1 and im2 can have different sizes but
-// ///     the im2 gradients need to have the same size as im2 and im1 weights should match im1.
-// ///
-// /// See: <https://www.ri.cmu.edu/pub_files/pub3/baker_simon_2002_3/baker_simon_2002_3.pdf>
-// #[pyfunction]
-// #[pyo3(
-//     name = "iclk",
-//     signature = (im1, im2, init_mapping=None, im1_weights=None, multi=true, max_iters=250, min_dimension=16, max_levels=8, stop_early=1e-3, patience=10, message=false)
-// )]
-// #[allow(clippy::type_complexity)]
-// #[allow(clippy::too_many_arguments)]
-// pub fn iclk_py<'py>(
-//     py: Python<'py>,
-//     im1: &Bound<'py, PyAny>,
-//     im2: &Bound<'py, PyAny>,
-//     init_mapping: Option<Mapping>,
-//     im1_weights: Option<&Bound<'py, PyAny>>,
-//     multi: bool,
-//     max_iters: u32,
-//     min_dimension: usize,
-//     max_levels: u32,
-//     stop_early: f32,
-//     patience: u32,
-//     message: bool,
-// ) -> Result<(Mapping, HashMap<u32, Vec<Vec<f32>>>)> {
-//     let _defer = DeferredSignal::new(py, "SIGINT")?;
+/// Main iclk routine, which works for an arbitrary number of channels.
+/// This returns the mapping that warps image 2 onto image 1's reference frame.
+/// The param history however, corresponds to the inverse mappings, i.e from 1 to 2.
+///
+/// Weights can be specified for image 1. They are concatenated to the reference image and
+/// warped together. The warped weights then affect that pixel's loss and is effectively
+/// discarded from the optimization step if it's zero.
+///
+/// Note: No input validation is performed here, im1 and im2 can have different sizes but
+///     the im2 gradients need to have the same size as im2 and im1 weights should match im1.
+///
+/// See: <https://www.ri.cmu.edu/pub_files/pub3/baker_simon_2002_3/baker_simon_2002_3.pdf>
+#[pyfunction]
+#[pyo3(
+    name = "iclk",
+    signature = (im1, im2, init_mapping=None, im1_weights=None, multi=true, max_iters=250, min_dimension=16, max_levels=8, stop_early=1e-3, patience=10, message=false)
+)]
+#[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments)]
+pub fn iclk_py<'py>(
+    py: Python<'py>,
+    im1: &Bound<'py, PyAny>,
+    im2: &Bound<'py, PyAny>,
+    init_mapping: Option<Mapping>,
+    im1_weights: Option<&Bound<'py, PyAny>>,
+    multi: bool,
+    max_iters: u32,
+    min_dimension: usize,
+    max_levels: u32,
+    stop_early: f32,
+    patience: u32,
+    message: bool,
+) -> Result<(Mapping, HashMap<u32, Vec<Vec<f32>>>)> {
+    let _defer = DeferredSignal::new(py, "SIGINT")?;
 
-//     let im1 = pyarray_to_im_bridge(im1)?;
-//     let im2 = pyarray_to_im_bridge(im2)?;
-//     let weights = im1_weights.map(|a| pyarray_to_im_bridge(a)).transpose()?;
+    let im1 = pyarray_to_im_bridge(im1)?;
+    let im2 = pyarray_to_im_bridge(im2)?;
+    let weights = im1_weights.map(|a| pyarray_to_im_bridge(a)).transpose()?;
 
-//     iclk_array(
-//         &im1,
-//         &im2,
-//         init_mapping.unwrap_or(Mapping::from_params(vec![0.0; 8])),
-//         weights.as_ref(),
-//         multi,
-//         Some(max_iters),
-//         Some(min_dimension),
-//         Some(max_levels),
-//         Some(stop_early),
-//         Some(patience),
-//         message,
-//     )
-// }
+    iclk_array(
+        &im1,
+        &im2,
+        init_mapping.unwrap_or(Mapping::from_standard_params(vec![0.0; 8], None)?),
+        weights.as_ref(),
+        multi,
+        Some(max_iters),
+        Some(min_dimension),
+        Some(max_levels),
+        Some(stop_early),
+        Some(patience),
+        message,
+    )
+}
 
-// /// Estimate pairwise registration using iclk
-// #[pyfunction]
-// #[pyo3(
-//     name = "pairwise_iclk",
-//     signature = (frames, init_mappings=None, multi=true, max_iters=250, min_dimension=16, max_levels=8, stop_early=1e-3, patience=10, message=false)
-// )]
-// #[allow(clippy::type_complexity)]
-// #[allow(clippy::too_many_arguments)]
-// pub fn pairwise_iclk_py<'py>(
-//     py: Python<'py>,
-//     frames: Vec<Bound<'py, PyAny>>,
-//     init_mappings: Option<Vec<Mapping>>,
-//     multi: bool,
-//     max_iters: u32,
-//     min_dimension: usize,
-//     max_levels: u32,
-//     stop_early: f32,
-//     patience: u32,
-//     message: bool,
-// ) -> Result<(Vec<Mapping>, Vec<HashMap<u32, Vec<Vec<f32>>>>)> {
-//     let _defer = DeferredSignal::new(py, "SIGINT")?;
+/// Estimate pairwise registration using iclk
+#[pyfunction]
+#[pyo3(
+    name = "pairwise_iclk",
+    signature = (frames, init_mappings=None, multi=true, max_iters=250, min_dimension=16, max_levels=8, stop_early=1e-3, patience=10, message=false)
+)]
+#[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments)]
+pub fn pairwise_iclk_py<'py>(
+    py: Python<'py>,
+    frames: Vec<Bound<'py, PyAny>>,
+    init_mappings: Option<Vec<Mapping>>,
+    multi: bool,
+    max_iters: u32,
+    min_dimension: usize,
+    max_levels: u32,
+    stop_early: f32,
+    patience: u32,
+    message: bool,
+) -> Result<(Vec<Mapping>, Vec<HashMap<u32, Vec<Vec<f32>>>>)> {
+    let _defer = DeferredSignal::new(py, "SIGINT")?;
 
-//     let frames: Vec<Array3<f32>> = frames
-//         .iter()
-//         .map(pyarray_to_im_bridge::<f32>)
-//         .collect::<Result<Vec<_>, _>>()?;
+    let frames: Vec<Array3<f32>> = frames
+        .iter()
+        .map(pyarray_to_im_bridge::<f32>)
+        .collect::<Result<Vec<_>, _>>()?;
 
-//     pairwise_iclk(
-//         &frames,
-//         &init_mappings.unwrap_or(vec![Mapping::from_params(vec![0.0; 8]); frames.len() - 1])[..],
-//         multi,
-//         Some(max_iters),
-//         Some(min_dimension),
-//         Some(max_levels),
-//         Some(stop_early),
-//         Some(patience),
-//         message,
-//     )
-// }
+    pairwise_iclk(
+        &frames,
+        &init_mappings.unwrap_or(vec![
+            Mapping::from_standard_params(vec![0.0; 8], None)?;
+            frames.len() - 1
+        ])[..],
+        multi,
+        Some(max_iters),
+        Some(min_dimension),
+        Some(max_levels),
+        Some(stop_early),
+        Some(patience),
+        message,
+    )
+}
 
-// /// Given an image, return an image pyramid with the largest size first and halving the size
-// /// every time until either the max-levels are reached or the minimum size is reached.
-// #[pyfunction]
-// #[pyo3(
-//     name = "img_pyramid",
-//     signature = (im, min_dimension=16, max_levels=8),
-// )]
-// pub fn img_pyramid_py<'py>(
-//     py: Python<'py>,
-//     im: &Bound<'py, PyAny>,
-//     min_dimension: usize,
-//     max_levels: u32,
-// ) -> PyResult<Vec<Py<PyAny>>> {
-//     let _defer = DeferredSignal::new(py, "SIGINT")?;
+/// Given an image, return an image pyramid with the largest size first and halving the size
+/// every time until either the max-levels are reached or the minimum size is reached.
+#[pyfunction]
+#[pyo3(
+    name = "img_pyramid",
+    signature = (im, min_dimension=16, max_levels=8),
+)]
+pub fn img_pyramid_py<'py>(
+    py: Python<'py>,
+    im: &Bound<'py, PyAny>,
+    min_dimension: usize,
+    max_levels: u32,
+) -> PyResult<Vec<Py<PyAny>>> {
+    let _defer = DeferredSignal::new(py, "SIGINT")?;
 
-//     Ok(img_pyramid(
-//         &pyarray_to_im_bridge(im)?,
-//         (min_dimension, min_dimension),
-//         max_levels,
-//     )
-//     .iter()
-//     .map(|a| a.to_pyarray(py).to_owned().into())
-//     .collect())
-// }
+    Ok(img_pyramid(
+        &pyarray_to_im_bridge(im)?,
+        (min_dimension, min_dimension),
+        max_levels,
+    )
+    .iter()
+    .map(|a| a.to_pyarray(py).to_owned().into())
+    .collect())
+}

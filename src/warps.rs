@@ -98,112 +98,6 @@ impl Mapping {
         }
     }
 
-    /// Parameterization that always uses 9 parameters with some being 0.
-    /// This allows for a fast `from_params` which reshapes the 9 params into a 3x3, enforces constraints,
-    /// then adds the identity to it.
-    ///
-    /// Since this scheme is over-parameterized, some parameters need to be zero, and others might need more
-    /// to be further processed.
-    ///
-    /// For parameters `p1` to `p9`, only the following are expected to be non-zero:
-    ///   - For translation: `[p3, p6]`.
-    ///   - For homothety: `[p1, p3, p5, p6]`, with a constraint on `p1` and `p5`.
-    ///   - For similarity: `[p1, p2, p3, p4, p5, p6]`, with a constraint on `p2` and `p4`.
-    ///   - For affine: `[p1, p2, p3, p4, p5, p6]`.
-    ///   - For homography: `[p1, p2, p3, p4, p5, p6, p7, p8]`.
-    ///
-    /// Additional Constraints:
-    ///   - For a homothety, we set `p1'=p1+p5` and `p5=p1+p5`
-    ///   - For a similarity, we set `p2'=p4-p2` and `p2=p4-p2`
-    ///
-    /// This function will directly modify the passed in parameters and by applying any constraints.
-    pub fn from_fast_params_unchecked(
-        params: &mut Array1<f32>,
-        kind: TransformationType,
-        size: Option<(usize, usize)>,
-    ) -> Result<Self> {
-        match kind {
-            TransformationType::Identity => {
-                debug_assert!(params.iter().all(|&v| v == 0.0));
-                Self::identity(Some(kind), size)
-            },
-            TransformationType::Translational
-            | TransformationType::Homothety
-            | TransformationType::Similarity
-            | TransformationType::Affine
-            | TransformationType::Projective => {
-                debug_assert!(
-                    if kind == TransformationType::Translational {
-                        params.len() == 9 &&
-                        params[0] == 0.0 &&
-                        params[1] == 0.0 &&
-                        params[3] == 0.0 &&
-                        params[4] == 0.0 &&
-                        params[6] == 0.0 &&
-                        params[7] == 0.0 &&
-                        params[8] == 0.0
-                    } else {true}
-                );
-                debug_assert!(
-                    if kind == TransformationType::Homothety {
-                        params.len() == 9 &&
-                        params[1] == 0.0 &&
-                        params[3] == 0.0 &&
-                        params[6] == 0.0 &&
-                        params[7] == 0.0 &&
-                        params[8] == 0.0
-                    } else {true}
-                );
-                debug_assert!(
-                    if kind == TransformationType::Similarity || kind == TransformationType::Affine {
-                        params.len() == 9 &&
-                        params[6] == 0.0 &&
-                        params[7] == 0.0 &&
-                        params[8] == 0.0
-                    } else {true}
-                );
-                debug_assert!(
-                    if kind == TransformationType::Projective {
-                        params.len() == 9 &&
-                        params[8] == 0.0
-                    } else {true}
-                );
-                
-                if kind == TransformationType::Homothety {
-                    let p = params[0] + params[4];
-                    params[0] = p;
-                    params[4] = p;
-                } else if kind == TransformationType::Similarity {
-                    let p = params[3] - params[1];
-                    params[3] = p;
-                    params[1] = p;
-                }
-
-                let mat = Array2::eye(3) + params.to_shape((3, 3))?;
-
-                if kind == TransformationType::Homothety {
-                    params[4] = 0.0;
-                } else if kind == TransformationType::Similarity {
-                    params[3] = 0.0;
-                }
-
-                Ok(Self::new(mat.into_dyn(), kind, size))
-            }
-            TransformationType::OpticalFlow if size.is_some() => {
-                unimplemented!()
-            },
-            _ => Err(anyhow!("Cannot create mapping of unknown mapping type or an optical flow mapping without a size."))
-        }
-    }
-
-    pub fn to_fast_params_unchecked(&self) -> Result<Array1<f32>> {
-        if self.kind == TransformationType::OpticalFlow {
-            unimplemented!()
-        }
-        let params = -Array2::<f32>::eye(3) + self.mat.view().into_dimensionality::<Ix2>()?;
-        Ok(params.into_flat())
-    }
-
     /// Set size of area upon which the mapping can act.   
     pub fn with_size(mut self, size: (usize, usize)) -> Self {
         self._size = Some(size);
@@ -548,7 +442,7 @@ impl Mapping {
         if self.kind != TransformationType::OpticalFlow {
             params.iter_mut().for_each(|v| *v /= p.last().unwrap());
         }
-        Ok(p)
+        Ok(params)
     }
 
     /// Return a purely scaling (affine) Mapping.

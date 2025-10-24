@@ -80,7 +80,7 @@ pub fn benchmark_iclk(c: &mut Criterion) {
                 let (_map, _) = iclk(
                     &img_src,
                     &img_dst,
-                    Mapping::from_params(vec![0.0; 8]),
+                    Mapping::from_standard_params(vec![0.0; 8], None).unwrap(),
                     None,
                     false,
                     Some(iters),
@@ -121,7 +121,7 @@ pub fn benchmark_merge_images(c: &mut Criterion) {
     )
     .scale_by(1.0 / 16.0)
     .unwrap();
-    let maps = [Mapping::identity(None, None), map];
+    let maps = [Mapping::identity(None, None).unwrap(), map];
 
     c.bench_function("merge_images", |b| {
         b.iter(|| {

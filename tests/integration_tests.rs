@@ -56,9 +56,10 @@ fn test_lk() {
             [0.4479, -0.0426, 79.3745],
             [-0.1567, 0.6156, 39.4790],
             [-0.0006, -0.0001, 0.8669]
-        ].into_dyn(),
+        ]
+        .into_dyn(),
         TransformationType::Projective,
-        None
+        None,
     );
 
     let img_src = ImageReader::open("tests/source.png")
@@ -75,7 +76,7 @@ fn test_lk() {
     let (estimated_map, _) = iclk(
         &img_src,
         &img_dst,
-        Mapping::identity(Some(TransformationType::Translational), None).unwrap(),
+        Mapping::identity(Some(TransformationType::Projective), None).unwrap(),
         None,
         true,
         Some(250),
