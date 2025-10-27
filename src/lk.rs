@@ -1,77 +1,29 @@
-use std::collections::{HashMap, VecDeque};
+use std::{
+    collections::{HashMap, VecDeque},
+};
 
 use anyhow::{anyhow, Result};
+use clap::ValueEnum;
 use conv::{ValueFrom, ValueInto};
 use image::{GrayImage, Luma, Pixel};
-use imageproc::{
-    definitions::{Clamp, Image},
-    gradients::{HORIZONTAL_PREWITT, VERTICAL_PREWITT},
-};
+use imageproc::definitions::{Clamp, Image};
 use itertools::izip;
 use ndarray::{
-    concatenate, par_azip, s, stack, Array, Array1, Array2, Array3, ArrayBase, Axis, NewAxis,
-    RawData,
+    concatenate, par_azip, s, stack, Array1, Array2, Array3, ArrayBase, ArrayD, Axis, Data, NewAxis
 };
 use ndarray_linalg::solve::Inverse;
-use ndarray_ndimage::{correlate, BorderMode};
 use numpy::{Ix3, ToPyArray};
 use photoncube::{signals::DeferredSignal, transforms::ref_image_to_array3};
 use pyo3::prelude::*;
 use rayon::prelude::*;
+use strum::VariantArray;
 
 use crate::{
     bridge::pyarray_to_im_bridge,
+    gradients::{gradients, Kernel},
     utils::get_pbar,
     warps::{Mapping, TransformationType},
 };
-
-// Taken from https://github.com/scikit-image/scikit-image/blob/main/src/skimage/filters/edges.py
-// Note: Usually the horizontal/vertical filters are flipped but we are using correlation not convolution.
-// TODO: This would be more efficient as two separable kernels...
-#[rustfmt::skip]
-pub static HORIZONTAL_FARID: [f32; 25] = [
-    0.0041276 ,  0.01041999,  0.        , -0.01041999, -0.0041276 ,
-    0.02730815,  0.0689385 ,  0.        , -0.0689385 , -0.02730815,
-    0.04673226,  0.117974  ,  0.        , -0.117974  , -0.04673226,
-    0.02730815,  0.0689385 ,  0.        , -0.0689385 , -0.02730815,
-    0.0041276 ,  0.01041999,  0.        , -0.01041999, -0.0041276 
-];
-
-#[rustfmt::skip]
-pub static VERTICAL_FARID: [f32; 25] = [ 
-     0.0041276 ,  0.02730815,  0.04673226,  0.02730815,  0.0041276 ,
-     0.01041999,  0.0689385 ,  0.117974  ,  0.0689385 ,  0.01041999,
-     0.        ,  0.        ,  0.        ,  0.        ,  0.        ,
-    -0.01041999, -0.0689385 , -0.117974  , -0.0689385 , -0.01041999,
-    -0.0041276 , -0.02730815, -0.04673226, -0.02730815, -0.0041276 
-];
-
-/// Compute image gradients using Prewitt operator
-/// Returned (dx, dy) pair as HxWxC arrays.
-pub fn gradients<S>(arr: &ArrayBase<S, Ix3>) -> (Array3<f32>, Array3<f32>)
-where
-    S: RawData<Elem = f32> + ndarray::Data,
-{
-    let dx = correlate(
-        &arr.view(),
-        &Array3::from_shape_vec((3, 3, 1), HORIZONTAL_PREWITT.to_vec())
-            .expect("Filter should contain 9 elements.")
-            .mapv(|v| v as f32)
-            .view(),
-        BorderMode::Reflect,
-        0,
-    );
-    let dy = correlate(
-        &arr.view(),
-        &Array3::from_shape_vec((3, 3, 1), VERTICAL_PREWITT.to_vec())
-            .expect("Filter should contain 9 elements.")
-            .mapv(|v| v as f32)
-            .view(),
-        BorderMode::Reflect,
-        0,
-    );
-    (dx, dy)
-}
 
 /// Estimate the warp that maps `img2` to `img1` using the Pyramidal (or multi-level)
 /// Inverse Compositional Lucas-Kanade algorithm. This is akin to calling `iclk` on each level
@@ -83,8 +35,9 @@ pub fn iclk<P>(
     im1: &Image<P>,
     im2: &Image<P>,
     init_mapping: Mapping,
-    im1_weights: Option<&GrayImage>,
     multi: bool,
+    im1_weights: Option<&GrayImage>,
+    kernel: Option<&Kernel>,
     max_iters: Option<u32>,
     min_dimension: Option<usize>,
     max_levels: Option<u32>,
@@ -110,8 +63,9 @@ where
         &im1,
         &im2,
         init_mapping,
-        weights.as_ref(),
         multi,
+        weights.as_ref(),
+        kernel,
         max_iters,
         min_dimension,
         max_levels,
@@ -128,8 +82,9 @@ pub fn iclk_array<S>(
     im1: &ArrayBase<S, Ix3>,
     im2: &ArrayBase<S, Ix3>,
     init_mapping: Mapping,
-    im1_weights: Option<&ArrayBase<S, Ix3>>,
     multi: bool,
+    im1_weights: Option<&ArrayBase<S, Ix3>>,
+    kernel: Option<&Kernel>,
     max_iters: Option<u32>,
     min_dimension: Option<usize>,
     max_levels: Option<u32>,
@@ -138,7 +93,7 @@ pub fn iclk_array<S>(
     message: bool,
 ) -> Result<(Mapping, HashMap<u32, Vec<Vec<f32>>>)>
 where
-    S: RawData<Elem = f32> + ndarray::Data + Sync,
+    S: Data<Elem = f32> + Sync,
 {
     let mut all_params_history = HashMap::new();
 
@@ -150,6 +105,7 @@ where
             im2,
             init_mapping,
             im1_weights,
+            kernel,
             max_iters,
             stop_early,
             patience,
@@ -197,6 +153,7 @@ where
             im2,
             mapping,
             weights.as_ref(),
+            kernel,
             max_iters,
             stop_early,
             patience,
@@ -222,13 +179,14 @@ fn _iclk_single<S>(
     im2: &ArrayBase<S, Ix3>,
     init_mapping: Mapping,
     im1_weights: Option<&ArrayBase<S, Ix3>>,
+    kernel: Option<&Kernel>,
     max_iters: Option<u32>,
     stop_early: Option<f32>,
     patience: Option<u32>,
     message: Option<&str>,
 ) -> Result<(Mapping, Vec<Vec<f32>>)>
 where
-    S: RawData<Elem = f32> + ndarray::Data + Sync,
+    S: Data<Elem = f32> + Sync,
 {
     // Initialize values
     let mut params = init_mapping.inverse()?.to_standard_params()?;
@@ -236,7 +194,7 @@ where
     let num_points = w * h;
     let num_params = params.len();
 
-    let points = Array::from_shape_fn((num_points, 2), |(i, j)| if j == 0 { i % w } else { i / w });
+    let points = Mapping::grid_points((h, w));
     let xs = points.column(0).mapv(|v| v as f32);
     let ys = points.column(1).mapv(|v| v as f32);
     let mut img1_array_with_weights;
@@ -250,7 +208,7 @@ where
         (im1.view(), false)
     };
     let mut warped_im1gray_pixels = Array2::<f32>::zeros((num_points, c + has_weights as usize));
-    let (dx, dy) = gradients(im2);
+    let (dx, dy) = gradients(im2, kernel.unwrap_or(&Kernel::FARID).to_owned())?;
     let img2_pixels = im2.view().into_shape_with_order((num_points, c))?;
     let mut valid = Array1::<bool>::from_elem(num_points, false);
 
@@ -264,9 +222,7 @@ where
     let zeros: Array1<f32> = ArrayBase::zeros(num_points);
 
     let steepest_descent_ic = match init_mapping.kind {
-        TransformationType::Identity => {
-            return Ok((Mapping::identity(None, None).unwrap(), vec![vec![]]))
-        }
+        TransformationType::Identity => return Ok((Mapping::identity(None, None)?, vec![vec![]])),
         TransformationType::Translational => {
             // Jacobian is the identity, so just return the gradients
             grad_im2
@@ -389,14 +345,14 @@ where
         .axis_iter(Axis(0))
         .map(|cn| cn.t().dot(&cn))
         .fold(Array2::<f32>::zeros((num_params, num_params)), |a, b| a + b);
-    let hessian_inv = hessian.inv().unwrap();
+    let hessian_inv = hessian.inv()?;
     let steepest_descent_ic_t = steepest_descent_ic.permuted_axes([0, 2, 1]);
 
     // Tracking variables
     let pbar = get_pbar(max_iters.unwrap_or(250) as usize, message);
     let mut params_history = vec![];
     params_history.push(params.clone());
-    let mut dps: VecDeque<Array2<f32>> = VecDeque::with_capacity(patience.unwrap_or(10) as usize);
+    let mut last_few_mats: VecDeque<ArrayD<f32>> = VecDeque::with_capacity(patience.unwrap_or(10) as usize);
 
     // Main optimization loop
     for i in 0..max_iters.unwrap_or(250) {
@@ -438,7 +394,7 @@ where
             .reduce(|| Array2::<f32>::zeros((num_params, 1)), |a, b| a + b);
         let dp: Array2<f32> = hessian_inv.dot(&sd_param_updates);
         let mapping_dp =
-            Mapping::from_standard_params(dp.clone().into_flat().to_vec(), Some((h, w)))?;
+            Mapping::from_standard_params(dp.into_flat().to_vec(), Some((h, w)))?;
 
         // Update the parameters
         params = mapping
@@ -446,18 +402,25 @@ where
             .to_standard_params()?;
         params_history.push(params.clone().to_vec());
 
-        // Push back dp update, pop old one if deque is full
+        // Push back mapping matrix, pop old one if deque is full
         if i >= patience.unwrap_or(10) {
-            dps.pop_front();
+            last_few_mats.pop_front();
         }
-        dps.push_back(dp);
+        last_few_mats.push_back(mapping.mat.clone());
 
-        // Early exit if average dp is small
-        let avg_dp = &dps
+        // Early exit if both averages of patience/2 mats are close
+        let prev_avg_mat = &last_few_mats
+            .iter().rev()
+            .take(last_few_mats.len()/2)
+            .fold(ArrayD::<f32>::zeros(mapping.mat.shape()), |acc, e| acc + e)
+            / (last_few_mats.len()/2) as f32;
+
+        let current_avg_mat = &last_few_mats
             .iter()
-            .fold(Array2::<f32>::zeros((num_params, 1)), |acc, e| acc + e)
-            / dps.len() as f32;
-        if Array2::<f32>::zeros((num_params, 1)).abs_diff_eq(&avg_dp, stop_early.unwrap_or(1e-3)) {
+            .take(last_few_mats.len()/2)
+            .fold(ArrayD::<f32>::zeros(mapping.mat.shape()), |acc, e| acc + e)
+            / (last_few_mats.len()/2) as f32;
+        if current_avg_mat.relative_eq(&prev_avg_mat, f32::EPSILON, stop_early.unwrap_or(1e-3)) && i > patience.unwrap_or(10) {
             break;
         }
     }
@@ -476,6 +439,7 @@ pub fn pairwise_iclk<S>(
     frames: &[ArrayBase<S, Ix3>],
     init_mappings: &[Mapping],
     multi: bool,
+    kernel: Option<&Kernel>,
     max_iters: Option<u32>,
     min_dimension: Option<usize>,
     max_levels: Option<u32>,
@@ -484,14 +448,15 @@ pub fn pairwise_iclk<S>(
     message: bool,
 ) -> Result<(Vec<Mapping>, Vec<HashMap<u32, Vec<Vec<f32>>>>)>
 where
-    S: RawData<Elem = f32> + ndarray::Data + Sync,
+    S: Data<Elem = f32> + Sync,
 {
     let msg = if message { Some("Matching") } else { None };
     let pbar = get_pbar(frames.len() - 1, msg);
 
     // Iterate over sliding window of pairwise frames (in parallel!)
     let (mappings, hists) = frames
-        .par_windows(2)
+        // .par_windows(2)
+        .windows(2)
         .zip(init_mappings)
         .map(|(window, init_mapping)| {
             pbar.inc(1);
@@ -499,8 +464,9 @@ where
                 &window[0],
                 &window[1],
                 init_mapping.clone(),
-                None,
                 multi,
+                None,
+                kernel,
                 max_iters,
                 min_dimension,
                 max_levels,
@@ -527,7 +493,7 @@ pub fn img_pyramid<S>(
     max_levels: u32,
 ) -> Vec<Array3<f32>>
 where
-    S: RawData<Elem = f32> + ndarray::Data,
+    S: Data<Elem = f32>,
 {
     let mut stack = vec![im.to_owned()];
     let (min_width, min_height) = min_dimensions;
@@ -561,13 +527,13 @@ where
 /// discarded from the optimization step if it's zero.
 ///
 /// Note: No input validation is performed here, im1 and im2 can have different sizes but
-///     the im2 gradients need to have the same size as im2 and im1 weights should match im1.
+///     im1 weights should match im1.
 ///
 /// See: <https://www.ri.cmu.edu/pub_files/pub3/baker_simon_2002_3/baker_simon_2002_3.pdf>
 #[pyfunction]
 #[pyo3(
     name = "iclk",
-    signature = (im1, im2, init_mapping=None, im1_weights=None, multi=true, max_iters=250, min_dimension=16, max_levels=8, stop_early=1e-3, patience=10, message=false)
+    signature = (im1, im2, init_mapping=None, multi=true, im1_weights=None, kernel="farid", max_iters=250, min_dimension=16, max_levels=8, stop_early=1e-3, patience=10, message=false)
 )]
 #[allow(clippy::type_complexity)]
 #[allow(clippy::too_many_arguments)]
@@ -576,8 +542,9 @@ pub fn iclk_py<'py>(
     im1: &Bound<'py, PyAny>,
     im2: &Bound<'py, PyAny>,
     init_mapping: Option<Mapping>,
-    im1_weights: Option<&Bound<'py, PyAny>>,
     multi: bool,
+    im1_weights: Option<&Bound<'py, PyAny>>,
+    kernel: &str,
     max_iters: u32,
     min_dimension: usize,
     max_levels: u32,
@@ -590,13 +557,21 @@ pub fn iclk_py<'py>(
     let im1 = pyarray_to_im_bridge(im1)?;
     let im2 = pyarray_to_im_bridge(im2)?;
     let weights = im1_weights.map(|a| pyarray_to_im_bridge(a)).transpose()?;
+    let kernel = Kernel::from_str(kernel, true).map_err(|_| {
+        anyhow!(
+            "Invalid variant: Expected one of {:?}, got {:}",
+            Kernel::VARIANTS.to_vec(),
+            kernel
+        )
+    })?;
 
     iclk_array(
         &im1,
         &im2,
         init_mapping.unwrap_or(Mapping::from_standard_params(vec![0.0; 8], None)?),
-        weights.as_ref(),
         multi,
+        weights.as_ref(),
+        Some(&kernel),
         Some(max_iters),
         Some(min_dimension),
         Some(max_levels),
@@ -610,7 +585,7 @@ pub fn iclk_py<'py>(
 #[pyfunction]
 #[pyo3(
     name = "pairwise_iclk",
-    signature = (frames, init_mappings=None, multi=true, max_iters=250, min_dimension=16, max_levels=8, stop_early=1e-3, patience=10, message=false)
+    signature = (frames, init_mappings=None, multi=true, kernel="farid", max_iters=250, min_dimension=16, max_levels=8, stop_early=1e-3, patience=10, message=false)
 )]
 #[allow(clippy::type_complexity)]
 #[allow(clippy::too_many_arguments)]
@@ -619,6 +594,7 @@ pub fn pairwise_iclk_py<'py>(
     frames: Vec<Bound<'py, PyAny>>,
     init_mappings: Option<Vec<Mapping>>,
     multi: bool,
+    kernel: &str,
     max_iters: u32,
     min_dimension: usize,
     max_levels: u32,
@@ -632,7 +608,14 @@ pub fn pairwise_iclk_py<'py>(
         .iter()
         .map(pyarray_to_im_bridge::<f32>)
         .collect::<Result<Vec<_>, _>>()?;
-
+    let kernel = Kernel::from_str(kernel, true).map_err(|_| {
+        anyhow!(
+            "Invalid variant: Expected one of {:?}, got {:}",
+            Kernel::VARIANTS.to_vec(),
+            kernel
+        )
+    })?;
+    
     pairwise_iclk(
         &frames,
         &init_mappings.unwrap_or(vec![
@@ -640,6 +623,7 @@ pub fn pairwise_iclk_py<'py>(
             frames.len() - 1
         ])[..],
         multi,
+        Some(&kernel),
         Some(max_iters),
         Some(min_dimension),
         Some(max_levels),

@@ -21,7 +21,7 @@ def plot_params(
 
     for (name, data), ax in zip(param_groups.items(), axes.flatten()):
         data = {
-            int(k): [Mapping.from_params(i).rescale(1 / int(k)).get_params() for i in v]
+            int(k): [Mapping.from_standard_params(i, None).scale_by(1 / int(k)).to_standard_params() for i in v]
             for k, v in data.items()
         }
         data = sorted(data.items(), reverse=True)

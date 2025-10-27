@@ -180,6 +180,7 @@ pub fn animate_warp_py<'py>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn stabilized_video<P, R: AsRef<Path>>(
     mappings: &[Mapping],
     frames: &[Image<P>],

@@ -4,6 +4,8 @@ pub use clap::Parser;
 use clap::{Args, Subcommand};
 use photoncube::transforms::Transform;
 
+use crate::{gradients::Kernel, warps::TransformationType};
+
 fn validate_normalized(p: &str) -> Result<f32, String> {
     let value = p.parse::<f32>().map_err(|_| "Invalid value")?;
     if (0.0..=1.0).contains(&value) {
@@ -72,12 +74,12 @@ pub struct MatchingArgs {
     #[arg(long, default_value_t = 250)]
     pub iterations: u32,
 
-    /// Stop optimization process when parameter updates have an L1 norm less than this value
+    /// Stop optimization process when relative parameters updates are less than this value
     #[arg(long, default_value_t = 1e-3)]
     pub early_stop: f32,
 
     /// Controls window size over which parameter updates are averaged, this average is then used in `early_stop`
-    #[arg(long, default_value_t = 10)]
+    #[arg(long, default_value_t = 20)]
     pub patience: u32,
 
     /// Maximum number of levels to use (only used when `--multi`)
@@ -99,6 +101,14 @@ pub struct MatchingArgs {
     /// If enabled, convert images to grayscale then perform matching
     #[arg(long, default_value_t = false)]
     pub grayscale: bool,
+
+    /// Specify which type of mapping to use when matching
+    #[arg(long, default_value = "projective")]
+    pub kind: TransformationType,
+
+    /// Specify which kernel to use when computing gradients
+    #[arg(long, default_value = "farid")]
+    pub kernel: Kernel,
 }
 
 #[derive(Args, Debug, Clone)]

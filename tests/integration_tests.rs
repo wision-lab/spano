@@ -3,6 +3,7 @@ use image::{ImageReader, Rgb};
 use imageproc::assert_pixels_eq_within;
 use ndarray::array;
 use spano::{
+    gradients::Kernel,
     lk::iclk,
     warps::{Mapping, TransformationType},
 };
@@ -77,8 +78,9 @@ fn test_lk() {
         &img_src,
         &img_dst,
         Mapping::identity(Some(TransformationType::Projective), None).unwrap(),
-        None,
         true,
+        None,
+        Some(&Kernel::FARID),
         Some(250),
         Some(25),
         Some(5),

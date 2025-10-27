@@ -81,13 +81,14 @@ pub fn benchmark_iclk(c: &mut Criterion) {
                     &img_src,
                     &img_dst,
                     Mapping::from_standard_params(vec![0.0; 8], None).unwrap(),
-                    None,
                     false,
+                    None,
+                    None,
                     Some(iters),
                     None,
                     None,
                     Some(1e-12),
-                    Some(1),
+                    Some(2),
                     false,
                 )
                 .unwrap();

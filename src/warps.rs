@@ -7,8 +7,8 @@ use image::Pixel;
 use imageproc::definitions::{Clamp, Image};
 use itertools::{chain, multizip, Itertools};
 use ndarray::{
-    array, concatenate, s, stack, Array, Array1, Array2, Array3, ArrayBase, ArrayD, Axis,
-    Dimension, Ix3, RawData,
+    array, concatenate, s, stack, Array, Array1, Array2, Array3, ArrayBase, ArrayD, Axis, Data,
+    DataMut, Dimension, Ix3,
 };
 use ndarray_interp::interp1d::{cubic_spline::CubicSpline, Interp1DBuilder, Linear};
 use ndarray_linalg::solve::Inverse;
@@ -288,7 +288,7 @@ impl Mapping {
         background: Option<Array1<T>>,
     ) -> Result<(Array3<T>, Array2<bool>)>
     where
-        S: RawData<Elem = T> + ndarray::Data,
+        S: Data<Elem = T>,
         T: num_traits::Zero + Clone + Copy + ValueInto<f32> + Send + Sync + Clamp<f32>,
         f32: From<T>,
     {
@@ -315,9 +315,9 @@ impl Mapping {
         func: Option<fn(&mut [T], &[T])>,
     ) -> Result<()>
     where
-        S1: RawData<Elem = T> + ndarray::Data,
-        S2: RawData<Elem = T> + ndarray::DataMut,
-        S3: RawData<Elem = bool> + ndarray::DataMut,
+        S1: Data<Elem = T>,
+        S2: DataMut<Elem = T>,
+        S3: DataMut<Elem = bool>,
         T: num_traits::Zero + Clone + Copy + ValueInto<f32> + Send + Sync + Clamp<f32>,
         D1: Dimension,
         D2: Dimension,
@@ -553,7 +553,10 @@ impl Mapping {
             return Err(anyhow!("All mappings must be of same size!"));
         };
 
-        let mats: Vec<_> = maps.iter().map(|m| m.mat.view()).collect();
+        let mats: Vec<_> = maps
+            .iter()
+            .map(|m| m.mat.view().insert_axis(Axis(0)))
+            .collect();
         let params = concatenate(Axis(0), &mats[..])?;
 
         let interp_params = if maps.len() > 2 {
@@ -583,8 +586,11 @@ impl Mapping {
     #[staticmethod]
     #[pyo3(signature = (mappings))]
     pub fn accumulate(mappings: Vec<Self>) -> Vec<Self> {
-        chain([Mapping::identity(None, None).unwrap()], mappings)
-            .scan(Mapping::identity(None, None).unwrap(), |acc, x| {
+        let kind = mappings[0].kind;
+        let size = mappings[0].size();
+
+        chain([Mapping::identity(Some(kind), size).unwrap()], mappings)
+            .scan(Mapping::identity(Some(kind), size).unwrap(), |acc, x| {
                 *acc = acc.compose_with(&x).unwrap();
                 Some(acc.clone())
             })
@@ -771,15 +777,31 @@ impl Mapping {
     /// for a rescaled image (since the pixel coordinates get changed too).
     #[pyo3(signature = (scale))]
     pub fn scale_by(&self, scale: f32) -> Result<Self> {
+        let new_size = self.size().map(|(h, w)| {
+            (
+                (h as f32 * scale).ceil() as usize,
+                (w as f32 * scale).ceil() as usize,
+            )
+        });
+
         if self.kind == TransformationType::OpticalFlow {
-            let mut map = self.clone();
-            map.mat *= scale;
-            Ok(map)
+            // We cannot just do `self.mat *= scale`, as the flow map needs to change size too,
+            let (flow, _) = Self::from_scale(scale, scale).warp_array3(
+                &self.mat.view().into_dimensionality()?,
+                new_size.unwrap(),
+                None,
+            )?;
+            Ok(Self::new(
+                flow.into_dyn() * scale,
+                TransformationType::OpticalFlow,
+                new_size,
+            ))
         } else {
             let inv_scale_map = Self::from_scale(1.0 / scale, 1.0 / scale);
             let scale_map = Self::from_scale(scale, scale);
             let mut map = inv_scale_map.compose_with(self)?.compose_with(&scale_map)?;
             map.kind = self.kind;
+            map._size = new_size;
             Ok(map)
         }
     }
@@ -941,6 +963,27 @@ mod test_warps {
         let warped = map.warp_indices(&point);
         assert!(warped.is_ok());
         assert_relative_eq!(warped.unwrap(), array![[3.56534624, 0.61332092]]);
+    }
+
+    #[test]
+    fn test_interpolar_scalar() {
+        let map1 = Mapping::from_shift(10.0, 20.0);
+        let map2 = Mapping::from_shift(20.0, 40.0);
+        let expected = Mapping::from_shift(15.0, 30.0);
+        let middle =
+            Mapping::interpolate_scalar(vec![0.0, 1.0], [map1, map2].to_vec(), 0.5).unwrap();
+        assert_relative_eq!(expected.mat, middle.mat);
+    }
+
+    #[test]
+    fn test_with_respect_to() {
+        let map1 = Mapping::from_shift(10.0, 20.0);
+        let map2 = Mapping::from_shift(15.0, 30.0);
+        let map3 = Mapping::from_shift(20.0, 40.0);
+
+        let maps =
+            Mapping::with_respect_to([map1, map2.clone(), map3].to_vec(), map2.clone()).unwrap();
+        assert_relative_eq!(maps[1].mat, Array2::eye(3).into_dyn(), epsilon = 1e-5);
     }
 
     #[test]

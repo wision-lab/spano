@@ -38,6 +38,7 @@ dev = [
     "ipykernel>=6.29.5",
     "ipython>=8.12.3",
     "jupyter>=1.1.1",
+    "pyinvoke>=1.0.4",
     "sympy>=1.13.3",
 ]
 

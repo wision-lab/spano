@@ -42,6 +42,7 @@ strum = { version = "0.27.1", features = ["derive"] }
 numpy = "0.25.0"
 cached = "0.55.1"
 ndarray-ndimage = "0.5.0"
+ndarray-conv = "0.5.2"
 
 
 [package.metadata.cargo-machete]

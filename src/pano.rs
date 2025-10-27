@@ -124,7 +124,7 @@ where
     let num_ves = (slice.len_of(Axis(0)) / burst_size) / step;
     let num_frames_per_burst = burst_size / granularity;
     let mut mappings: Vec<Mapping> =
-        vec![Mapping::from_standard_params(vec![0.0; 2], None)?; num_ves - 1];
+        vec![Mapping::identity(Some(matching_args.kind), None)?; num_ves - 1];
     let mut all_mappings: Vec<Vec<Mapping>> = vec![];
     let mut virtual_exposures: Vec<Image<P>> = vec![];
 
@@ -207,9 +207,10 @@ where
                 .as_slice(),
             &mappings[..],
             false,
-            None,
-            None,
+            Some(&matching_args.kernel),
             Some(matching_args.iterations),
+            None,
+            None,
             Some(matching_args.early_stop),
             Some(matching_args.patience),
             true,
@@ -218,7 +219,7 @@ where
         println!("Done.");
 
         // Augment mapping type every iteration
-        mappings = mappings.iter().map(|m| m.upgrade().unwrap()).collect();
+        // mappings = mappings.iter().map(|m| m.upgrade().unwrap()).collect();
 
         if let Some(callback) = &callback_fn {
             callback(mappings.clone(), &virtual_exposures, lvl, num_lvls)?;
@@ -260,7 +261,7 @@ where
                     path.to_str()
                         .expect("Cannot join output visualization paths"),
                 ),
-                &process_fn,
+                process_fn,
                 Some(format!("({}/{}): Creating Preview...", num_lvls - lvl, num_lvls).as_str()),
             )
         },

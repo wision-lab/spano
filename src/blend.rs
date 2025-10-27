@@ -6,8 +6,8 @@ use image::Pixel;
 use imageproc::definitions::{Clamp, Image};
 use itertools::{multizip, Itertools};
 use ndarray::{
-    azip, concatenate, s, stack, Array, Array1, Array2, Array3, ArrayBase, Axis, Dimension, Ix3,
-    NewAxis, RawData,
+    azip, concatenate, s, stack, Array, Array1, Array2, Array3, ArrayBase, Axis, Data, DataMut,
+    Dimension, Ix3, NewAxis,
 };
 use numpy::{PyArray3, ToPyArray};
 use photoncube::transforms::{array3_to_image, ref_image_to_array3};
@@ -50,9 +50,9 @@ pub fn sample_array3_into<T, S1, S2, S3, D1, D2>(
     func: Option<fn(&mut [T], &[T])>,
 ) -> Result<()>
 where
-    S1: RawData<Elem = T> + ndarray::Data,
-    S2: RawData<Elem = T> + ndarray::DataMut,
-    S3: RawData<Elem = bool> + ndarray::DataMut,
+    S1: Data<Elem = T>,
+    S2: DataMut<Elem = T>,
+    S3: DataMut<Elem = bool>,
     T: num_traits::Zero + Clone + Copy + ValueInto<f32> + Send + Sync + Clamp<f32>,
     D1: Dimension,
     D2: Dimension,
@@ -307,7 +307,7 @@ pub fn merge_arrays<S>(
     message: Option<&str>,
 ) -> Result<Array3<f32>>
 where
-    S: RawData<Elem = f32> + ndarray::Data,
+    S: Data<Elem = f32>,
 {
     let [(h, w, c)] = frames.iter().map(|f| f.dim()).unique().collect_vec()[..] else {
         return Err(anyhow!("All frames must have same size."));

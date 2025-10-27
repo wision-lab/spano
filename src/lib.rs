@@ -1,8 +1,7 @@
-#![warn(unused_extern_crates)]
-
 pub mod blend;
 pub mod bridge;
 pub mod cli;
+pub mod gradients;
 pub mod lk;
 pub mod pano;
 pub mod scripts;

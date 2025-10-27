@@ -80,9 +80,10 @@ fn match_imgpair(global_args: &Cli, lk_args: &MatchingArgs) -> Result<()> {
         iclk(
             &img1,
             &img2,
-            Mapping::from_standard_params(vec![0.0; 8], None)?,
-            weights.as_ref(),
+            Mapping::identity(Some(lk_args.kind), None)?,
             lk_args.multi,
+            weights.as_ref(),
+            Some(&lk_args.kernel),
             Some(lk_args.iterations),
             Some(lk_args.min_size),
             Some(lk_args.max_lvls),
@@ -94,9 +95,10 @@ fn match_imgpair(global_args: &Cli, lk_args: &MatchingArgs) -> Result<()> {
         iclk(
             &img1,
             &img2,
-            Mapping::from_standard_params(vec![0.0; 8], None)?,
-            weights.as_ref(),
+            Mapping::identity(Some(lk_args.kind), None)?,
             lk_args.multi,
+            weights.as_ref(),
+            Some(&lk_args.kernel),
             Some(lk_args.iterations),
             Some(lk_args.min_size),
             Some(lk_args.max_lvls),
@@ -156,7 +158,7 @@ fn make_panorama(global_args: &Cli, pano_args: &PanoArgs) -> Result<()> {
             "Argument `granularity` must be smaller than `burst-size`."
         ));
     }
-    if pano_args.burst_size % pano_args.granularity != 0 {
+    if pano_args.burst_size.is_multiple_of(pano_args.granularity) {
         return Err(anyhow!(
             "Argument `granularity` must evenly divide `burst-size`."
         ));
