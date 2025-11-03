@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "spano"
-requires-python = ">=3.8"
+requires-python = ">=3.10"
 classifiers = [
     "Programming Language :: Rust",
     "Programming Language :: Python :: Implementation :: CPython",
@@ -38,7 +38,10 @@ dev = [
     "ipykernel>=6.29.5",
     "ipython>=8.12.3",
     "jupyter>=1.1.1",
+    "mypy>=1.18.2",
     "pyinvoke>=1.0.4",
+    "pyqt6>=6.7.1",
+    "scikit-image>=0.21.0",
     "sympy>=1.13.3",
 ]
 

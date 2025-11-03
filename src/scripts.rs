@@ -24,7 +24,7 @@ use crate::{
     cli::{Cli, Commands, MatchingArgs, PanoArgs, Parser},
     lk::iclk,
     pano::{panorama, visualization_callback},
-    utils::animate_warp,
+    utils::{animate_warp, load_weights},
     warps::Mapping,
 };
 
@@ -39,25 +39,7 @@ fn match_imgpair(global_args: &Cli, lk_args: &MatchingArgs) -> Result<()> {
     let (w1, h1) = img1.dimensions();
     let (w2, h2) = img2.dimensions();
 
-    let weights = if let Some(path) = &lk_args.weights {
-        let weights = ImageReader::open(path)?.decode()?.into_luma8();
-        let (weights_w, weights_h) = weights.dimensions();
-
-        if (h1 != weights_h) || (w1 != weights_w) {
-            return Err(anyhow!("Mask and reference image need to be of same size."));
-        }
-
-        let weights = resize(
-            &weights,
-            (w1 as f32 / lk_args.downscale).round() as u32,
-            (h1 as f32 / lk_args.downscale).round() as u32,
-            FilterType::CatmullRom,
-        );
-
-        Some(weights)
-    } else {
-        None
-    };
+    let weights = load_weights(lk_args.weights.as_deref(), h1, w1, lk_args.downscale)?;
 
     // Resize all to maximum dimensions, as defined by `downscale`.
     let img1 = resize(
@@ -121,7 +103,10 @@ fn match_imgpair(global_args: &Cli, lk_args: &MatchingArgs) -> Result<()> {
                 (h1 as f32 / lk_args.downscale).round() as usize,
                 (w1 as f32 / lk_args.downscale).round() as usize,
             ),
-            Some(Rgb([128, 0, 0])),
+            global_args
+                .bg_color
+                .as_ref()
+                .map(|v| *Rgb::from_slice(&v[..])),
         )?;
         out.save(&out_path)?;
         println!("Saving warped image to {out_path:?}...");
@@ -136,6 +121,10 @@ fn match_imgpair(global_args: &Cli, lk_args: &MatchingArgs) -> Result<()> {
             Some(global_args.viz_fps),
             Some(global_args.viz_step),
             Some(viz_path.to_path_buf()),
+            global_args
+                .bg_color
+                .as_ref()
+                .map(|v| *Rgb::from_slice(&v[..])),
             Some("Making Video..."),
         )?;
     }
@@ -158,7 +147,7 @@ fn make_panorama(global_args: &Cli, pano_args: &PanoArgs) -> Result<()> {
             "Argument `granularity` must be smaller than `burst-size`."
         ));
     }
-    if pano_args.burst_size.is_multiple_of(pano_args.granularity) {
+    if !pano_args.burst_size.is_multiple_of(pano_args.granularity) {
         return Err(anyhow!(
             "Argument `granularity` must evenly divide `burst-size`."
         ));
@@ -183,7 +172,7 @@ fn _make_panorama<P>(cube: PhotonCube, global_args: &Cli, pano_args: &PanoArgs) 
 where
     P: Pixel + PixelWithColorType + Send + Sync + 'static,
     <P as Pixel>::Subpixel:
-        num_traits::Zero + Clone + Copy + ValueInto<f32> + Send + Sync + Clamp<f32>,
+        num_traits::Zero + Clone + Copy + ValueInto<f32> + Send + Sync + Clamp<f32> + Clamp<u8>,
     [<P as Pixel>::Subpixel]: EncodableLayout,
     f32: From<<P as Pixel>::Subpixel>,
 {
@@ -247,6 +236,14 @@ where
             global_args.viz_step,
             pano_args.wrt,
             &post_process_im_fn,
+            global_args.bg_color.as_ref().map(|v| {
+                P::from_slice(
+                    &v.iter()
+                        .map(|&i| <P as Pixel>::Subpixel::clamp(i))
+                        .collect_vec()[..],
+                )
+                .to_owned()
+            }),
         )?)
     } else {
         None

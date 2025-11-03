@@ -4,7 +4,7 @@ use anyhow::Result;
 use conv::ValueInto;
 use image::{
     imageops::{resize, FilterType},
-    EncodableLayout, Pixel, PixelWithColorType,
+    EncodableLayout, Luma, Pixel, PixelWithColorType,
 };
 use imageproc::definitions::{Clamp, Image};
 use indicatif::{ParallelProgressIterator, ProgressStyle};
@@ -12,7 +12,10 @@ use itertools::Itertools;
 use ndarray::{Array1, ArrayD, Axis};
 use photoncube::{
     cube::PhotonCubeView,
-    transforms::{apply_transforms, array3_to_image, image_to_array3, unpack_single, Transform},
+    transforms::{
+        apply_transforms, array3_to_image, image_to_array3, ref_image_to_array3, unpack_single,
+        Transform,
+    },
 };
 use rayon::{
     iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator},
@@ -20,7 +23,10 @@ use rayon::{
 };
 
 use crate::{
-    blend::merge_images, cli::MatchingArgs, lk::pairwise_iclk, utils::stabilized_video,
+    blend::merge_images,
+    cli::MatchingArgs,
+    lk::pairwise_iclk,
+    utils::{load_weights, stabilized_video},
     warps::Mapping,
 };
 
@@ -105,6 +111,8 @@ where
     Ok(granular_frames)
 }
 
+#[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments)]
 pub fn panorama<P>(
     slice: PhotonCubeView,
     matching_args: &MatchingArgs,
@@ -144,6 +152,12 @@ where
     let num_lvls = (lvls_h as u32)
         .min(lvls_w as u32)
         .min(matching_args.max_lvls);
+    let weights = load_weights(
+        matching_args.weights.as_deref(),
+        h,
+        w,
+        matching_args.downscale,
+    )?;
 
     // -------------------- Main hierarchical matching process ----------------------------
     for lvl in (0..num_lvls).rev() {
@@ -195,6 +209,19 @@ where
             })
             .collect();
 
+        let resized_weights = weights.as_ref().map(|weight_im| {
+            let resized = resize(
+                weight_im,
+                (w as f32 / downscale as f32).round() as u32,
+                (h as f32 / downscale as f32).round() as u32,
+                FilterType::CatmullRom,
+            );
+
+            ref_image_to_array3::<Luma<u8>>(&resized)
+                    .mapv(|v| v as f32 / 255.0)
+                    .to_owned()
+        });
+
         // Estimate pairwise registration
         // TODO: Fix this needless copying!
         print!("({}/{}): Matching... ", num_lvls - lvl, num_lvls);
@@ -207,6 +234,7 @@ where
                 .as_slice(),
             &mappings[..],
             false,
+            resized_weights.as_ref(),
             Some(&matching_args.kernel),
             Some(matching_args.iterations),
             None,
@@ -230,12 +258,14 @@ where
     Ok((all_mappings, virtual_exposures, granular_frames))
 }
 
+#[allow(clippy::type_complexity)]
 pub fn visualization_callback<P, R, F>(
     viz_path: R,
     viz_fps: u64,
     viz_step: usize,
     wrt: f32,
     process_fn: &Option<F>,
+    background: Option<P>,
 ) -> Result<impl Fn(Vec<Mapping>, &[Image<P>], u32, u32) -> Result<()> + use<'_, P, R, F>>
 where
     P: Pixel + PixelWithColorType + Send + Sync,
@@ -262,6 +292,7 @@ where
                         .expect("Cannot join output visualization paths"),
                 ),
                 process_fn,
+                background,
                 Some(format!("({}/{}): Creating Preview...", num_lvls - lvl, num_lvls).as_str()),
             )
         },

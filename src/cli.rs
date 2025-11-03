@@ -58,6 +58,11 @@ pub struct Cli {
     /// Apply transformations to each frame (these can be composed)
     #[arg(short, long, value_enum, num_args(0..), global=true)]
     pub transform: Vec<Transform>,
+
+    /// Background color to use when visualizing warps, expects a comma-delimited array
+    /// of pixel values, (eg '0,0,0' for rgb or '0' for luma) [default: black]
+    #[arg(long, num_args = 0.., value_delimiter = ',', global = true)]
+    pub bg_color: Option<Vec<u8>>,
 }
 
 #[derive(Args, Debug, Clone)]

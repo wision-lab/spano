@@ -11,15 +11,16 @@ LKParams = Dict[int, List[List[float]]]
 def plot_params(
     param_groups: Dict[str, LKParams],
     normalize=False,
+    log=False,
 ):
     _, axes = plt.subplots(nrows=1, ncols=len(param_groups), sharey=True, squeeze=False)
 
-    if len(param_groups) > 1 and normalize:
-        print(
-            "WARNING: Normalizing each DOF independently, no direct comparison should be done between plots."
-        )
-
     for (name, data), ax in zip(param_groups.items(), axes.flatten()):
+        if len(data) > 1 and normalize:
+            print(
+                "WARNING: Normalizing each DOF independently, no direct comparison should be done between plots."
+            )
+    
         data = {
             int(k): [Mapping.from_standard_params(i, None).scale_by(1 / int(k)).to_standard_params() for i in v]
             for k, v in data.items()
@@ -29,8 +30,12 @@ def plot_params(
         num_params = max(np.array(v).shape[-1] for _, v in data) 
         data = np.concatenate([np.pad(v, ((0, 0), (0, num_params-np.array(v).shape[-1]))) for _, v in data])
 
+        if log:
+            ax.set_yscale("log")
+            data = np.abs(data)
+
         if normalize:
-            data /= np.abs(data).max(axis=0)
+            data /= np.abs(data).max(axis=0)            
 
         for i, v in enumerate(data.T):
             ax.plot(v, c=f"C{i}", label=i)
@@ -39,6 +44,8 @@ def plot_params(
             ax.axvline(x=offset, c="k", ls="--", alpha=0.2)
         ax.set_title(name)
     plt.legend(bbox_to_anchor=(1.04, 1), loc="upper left")
+    plt.ylabel(("Normalized " if normalize else "") + "Parameter Values")
+    plt.xlabel("Iterations")
     plt.show()
 
 

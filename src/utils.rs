@@ -8,7 +8,7 @@ use anyhow::{anyhow, Result};
 use conv::ValueInto;
 use image::{
     imageops::{resize, FilterType},
-    EncodableLayout, Luma, Pixel, PixelWithColorType, Primitive, Rgb, RgbImage,
+    EncodableLayout, GrayImage, ImageReader, Luma, Pixel, PixelWithColorType, Rgb, RgbImage,
 };
 use imageproc::definitions::{Clamp, Image};
 use indicatif::{ProgressBar, ProgressStyle};
@@ -40,6 +40,38 @@ pub fn get_pbar(len: usize, message: Option<&str>) -> ProgressBar {
     }
 }
 
+pub fn load_weights(
+    weights: Option<&str>,
+    expected_h: u32,
+    expected_w: u32,
+    downscale: f32,
+) -> Result<Option<GrayImage>> {
+    let weights = if let Some(path) = &weights {
+        let weights = ImageReader::open(path)?.decode()?.into_luma8();
+        let (weights_w, weights_h) = weights.dimensions();
+        
+        if (expected_h != weights_h) || (expected_w != weights_w) {
+            return Err(anyhow!(
+                "Mask and reference image need to be of same size, got {:?}, but expected {:?}",
+                (weights_h, weights_w),
+                (expected_h, expected_w)
+            ));
+        }
+
+        let weights = resize(
+            &weights,
+            (expected_w as f32 / downscale).round() as u32,
+            (expected_h as f32 / downscale).round() as u32,
+            FilterType::CatmullRom,
+        );
+        
+        Some(weights)
+    } else {
+        None
+    };
+    Ok(weights)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn animate_warp<P: AsRef<Path>>(
     img: &RgbImage,
@@ -49,6 +81,7 @@ pub fn animate_warp<P: AsRef<Path>>(
     fps: Option<u64>,
     step: Option<usize>,
     out_path: Option<P>,
+    background: Option<Rgb<u8>>,
     message: Option<&str>,
 ) -> Result<()> {
     if img_dir.is_none() && out_path.is_none() {
@@ -105,7 +138,7 @@ pub fn animate_warp<P: AsRef<Path>>(
                     .unwrap()
                     .scale_by(1.0 / current_scale as f32)
                     .unwrap()
-                    .warp_image(&resized, (h as usize, w as usize), Some(Rgb([0, 0, 0])))
+                    .warp_image(&resized, (h as usize, w as usize), background)
                     .unwrap();
 
                 annotate(
@@ -142,7 +175,7 @@ pub fn animate_warp<P: AsRef<Path>>(
 #[pyfunction]
 #[pyo3(
     name = "animate_warp",
-    signature = (img, params_history, img_dir=None, scale=1.0, fps=25, step=100, out_path=None, message=None)
+    signature = (img, params_history, img_dir=None, scale=1.0, fps=25, step=100, out_path=None, background=[0, 0, 0], message=None)
 )]
 #[allow(clippy::too_many_arguments)]
 pub fn animate_warp_py<'py>(
@@ -154,6 +187,7 @@ pub fn animate_warp_py<'py>(
     fps: Option<u64>,
     step: Option<usize>,
     out_path: Option<PathBuf>,
+    background: Option<[u8; 3]>,
     message: Option<&str>,
 ) -> PyResult<()> {
     let _defer = DeferredSignal::new(py, "SIGINT")?;
@@ -166,6 +200,7 @@ pub fn animate_warp_py<'py>(
         3 => array3_to_image(img.to_owned()),
         _ => return Err(anyhow!("Expected one or three channels, got {c}.").into()),
     };
+    let background = background.map(Rgb);
 
     animate_warp(
         &img,
@@ -175,6 +210,7 @@ pub fn animate_warp_py<'py>(
         fps,
         step,
         out_path,
+        background,
         message,
     )?;
     Ok(())
@@ -189,6 +225,7 @@ pub fn stabilized_video<P, R: AsRef<Path>>(
     step: Option<usize>,
     out_path: Option<R>,
     process_fn: &Option<impl Fn(Image<P>) -> Image<P> + Sync>,
+    background: Option<P>,
     message: Option<&str>,
 ) -> Result<()>
 where
@@ -241,9 +278,7 @@ where
                 .warp_image(
                     frame,
                     (canvas_h.ceil() as usize, canvas_w.ceil() as usize),
-                    Some(*P::from_slice(
-                        &vec![<P as Pixel>::Subpixel::DEFAULT_MIN_VALUE; P::CHANNEL_COUNT as usize],
-                    )),
+                    background,
                 )
                 .unwrap();
 

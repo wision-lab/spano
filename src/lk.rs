@@ -1,6 +1,4 @@
-use std::{
-    collections::{HashMap, VecDeque},
-};
+use std::collections::{HashMap, VecDeque};
 
 use anyhow::{anyhow, Result};
 use clap::ValueEnum;
@@ -9,17 +7,17 @@ use image::{GrayImage, Luma, Pixel};
 use imageproc::definitions::{Clamp, Image};
 use itertools::izip;
 use ndarray::{
-    concatenate, par_azip, s, stack, Array1, Array2, Array3, ArrayBase, ArrayD, Axis, Data, NewAxis
+    concatenate, par_azip, s, stack, Array1, Array2, Array3, ArrayBase, ArrayD, Axis, Data, NewAxis,
 };
 use ndarray_linalg::solve::Inverse;
-use numpy::{Ix3, ToPyArray};
+use numpy::{Ix3, PyArrayMethods, ToPyArray};
 use photoncube::{signals::DeferredSignal, transforms::ref_image_to_array3};
 use pyo3::prelude::*;
 use rayon::prelude::*;
 use strum::VariantArray;
 
 use crate::{
-    bridge::pyarray_to_im_bridge,
+    bridge::{pyarray_cast, pyarray_to_im_bridge},
     gradients::{gradients, Kernel},
     utils::get_pbar,
     warps::{Mapping, TransformationType},
@@ -352,7 +350,8 @@ where
     let pbar = get_pbar(max_iters.unwrap_or(250) as usize, message);
     let mut params_history = vec![];
     params_history.push(params.clone());
-    let mut last_few_mats: VecDeque<ArrayD<f32>> = VecDeque::with_capacity(patience.unwrap_or(10) as usize);
+    let mut last_few_mats: VecDeque<ArrayD<f32>> =
+        VecDeque::with_capacity(patience.unwrap_or(10) as usize);
 
     // Main optimization loop
     for i in 0..max_iters.unwrap_or(250) {
@@ -393,8 +392,7 @@ where
             // Sum them together, here we use reduce with a base value of zero
             .reduce(|| Array2::<f32>::zeros((num_params, 1)), |a, b| a + b);
         let dp: Array2<f32> = hessian_inv.dot(&sd_param_updates);
-        let mapping_dp =
-            Mapping::from_standard_params(dp.into_flat().to_vec(), Some((h, w)))?;
+        let mapping_dp = Mapping::from_standard_params(dp.into_flat().to_vec(), Some((h, w)))?;
 
         // Update the parameters
         params = mapping
@@ -410,17 +408,20 @@ where
 
         // Early exit if both averages of patience/2 mats are close
         let prev_avg_mat = &last_few_mats
-            .iter().rev()
-            .take(last_few_mats.len()/2)
+            .iter()
+            .rev()
+            .take(last_few_mats.len() / 2)
             .fold(ArrayD::<f32>::zeros(mapping.mat.shape()), |acc, e| acc + e)
-            / (last_few_mats.len()/2) as f32;
+            / (last_few_mats.len() / 2) as f32;
 
         let current_avg_mat = &last_few_mats
             .iter()
-            .take(last_few_mats.len()/2)
+            .take(last_few_mats.len() / 2)
             .fold(ArrayD::<f32>::zeros(mapping.mat.shape()), |acc, e| acc + e)
-            / (last_few_mats.len()/2) as f32;
-        if current_avg_mat.relative_eq(&prev_avg_mat, f32::EPSILON, stop_early.unwrap_or(1e-3)) && i > patience.unwrap_or(10) {
+            / (last_few_mats.len() / 2) as f32;
+        if current_avg_mat.relative_eq(&prev_avg_mat, f32::EPSILON, stop_early.unwrap_or(1e-3))
+            && i > patience.unwrap_or(10)
+        {
             break;
         }
     }
@@ -439,6 +440,7 @@ pub fn pairwise_iclk<S>(
     frames: &[ArrayBase<S, Ix3>],
     init_mappings: &[Mapping],
     multi: bool,
+    weights: Option<&ArrayBase<S, Ix3>>,
     kernel: Option<&Kernel>,
     max_iters: Option<u32>,
     min_dimension: Option<usize>,
@@ -465,7 +467,7 @@ where
                 &window[1],
                 init_mapping.clone(),
                 multi,
-                None,
+                weights,
                 kernel,
                 max_iters,
                 min_dimension,
@@ -585,7 +587,7 @@ pub fn iclk_py<'py>(
 #[pyfunction]
 #[pyo3(
     name = "pairwise_iclk",
-    signature = (frames, init_mappings=None, multi=true, kernel="farid", max_iters=250, min_dimension=16, max_levels=8, stop_early=1e-3, patience=10, message=false)
+    signature = (frames, init_mappings=None, multi=true, weights=None, kernel="farid", max_iters=250, min_dimension=16, max_levels=8, stop_early=1e-3, patience=10, message=false)
 )]
 #[allow(clippy::type_complexity)]
 #[allow(clippy::too_many_arguments)]
@@ -594,6 +596,7 @@ pub fn pairwise_iclk_py<'py>(
     frames: Vec<Bound<'py, PyAny>>,
     init_mappings: Option<Vec<Mapping>>,
     multi: bool,
+    weights: Option<&Bound<'_, PyAny>>,
     kernel: &str,
     max_iters: u32,
     min_dimension: usize,
@@ -615,7 +618,14 @@ pub fn pairwise_iclk_py<'py>(
             kernel
         )
     })?;
-    
+    let weights = weights.map(|w| {
+        pyarray_cast::<f32>(w)
+            .expect("Cannot load weights!")
+            .to_owned_array()
+            .into_dimensionality()
+            .expect("Weights must be 2 dimensional!")
+    });
+
     pairwise_iclk(
         &frames,
         &init_mappings.unwrap_or(vec![
@@ -623,6 +633,7 @@ pub fn pairwise_iclk_py<'py>(
             frames.len() - 1
         ])[..],
         multi,
+        weights.as_ref(),
         Some(&kernel),
         Some(max_iters),
         Some(min_dimension),

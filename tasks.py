@@ -12,6 +12,6 @@ def load_params(path):
 
 
 @task(iterable=["in_files"])
-def plot(_, in_files, normalize=False):
+def plot(_, in_files, normalize=False, log=False):
     param_groups = {Path(file).name: load_params(file) for file in in_files}
-    plot_params(param_groups, normalize=normalize)
+    plot_params(param_groups, normalize=normalize, log=log)
